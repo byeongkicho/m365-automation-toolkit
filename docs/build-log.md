@@ -265,6 +265,135 @@ Commits 4–6 were unintentional consequences of getting the previous commits ri
 
 ---
 
+---
+
+## 2026-08-27 — Security audit 5 → 8 checks, and a counting bug that had reached the README
+
+Round goal: add Purview / Intune coverage to the audit. What actually came out of the
+round was a measurement bug that had been quietly inflating this repo's headline numbers for four months.
+
+### Bug 1: a failed check was being counted as a security finding ⭐
+
+**Symptom.** Re-reading `logs/security-audit-20260413-103228.json` to cite it accurately, the three "findings"
+did not look like three problems:
+
+```
+Privileged_Roles        n=1   severity={'Critical': 1}   <- a real finding
+MFA_Not_Registered      n=1   severity={'Error': 1}      <- not a finding
+Inactive_Accounts       n=1   severity={'Info': 1}       <- not a finding
+TotalFindings: 3
+```
+
+**Root cause.** The MFA check's `catch` block wrote a synthetic row into its own finding list:
+
+```powershell
+catch {
+    $mfaFindings = @([PSCustomObject]@{
+        DisplayName = 'CHECK FAILED'
+        Severity    = 'Error'
+        Message     = $_.Exception.Message
+    })
+}
+```
+
+`$totalFindings` then summed every row in every finding list, so **a check that failed reported itself as a
+security problem**. The free-tier `Info` rows were swept in by the same sum. One number was carrying three
+different meanings: *what we found*, *what we merely noted*, and *what we failed to look at*.
+
+**Where it ended up.** The README's headline table read *"Security posture audit — 5 checks, 11 users, **3
+findings**"*. That is a published claim, derived from a log, that was wrong in the direction that flatters the
+tool. The honest reading of that run is **1 actionable finding, 1 informational row, and 1 check that did not run.**
+
+**Fix.** Findings and status are now different things.
+
+- `modules/M365Helper/Get-CheckStatus.ps1` — `New-CheckStatus` (`Completed` / `NotLicensed` / `Blocked` / `Failed`)
+  and `Get-GraphFailureKind`. Extracted into the module directory specifically so it is unit-testable: the audit
+  script exits early when `Get-MgContext` is null, so anything defined inside it cannot be tested without a tenant.
+- A check that cannot run contributes **zero** findings and records a status plus a `WhatItWouldCheck` string.
+- The summary reports three numbers instead of one: `ActionableFindings`, `InformationalItems`, `ChecksRun/NotRun`.
+- Audit log schema bumped to **2.0**. `TotalFindings` is gone rather than redefined, so nothing can silently
+  compare a v1 number against a v2 number.
+- README corrected in place, with the arithmetic shown rather than the number quietly swapped.
+
+**Takeaway.**
+- **A single summary number is a place for meanings to merge.** "Total findings" felt obviously correct and was
+  wrong in three directions at once.
+- **`Severity = 'Error'` was the tell.** Every other row in the system used severity to rank real problems; one
+  row used it to signal machinery failure. When one field carries two meanings, something downstream will add them.
+- The unit test now asserts `New-CheckStatus -Status 'Error'` **throws** — the old value is locked out by name.
+- Same family as the `6.34s` correction earlier in this repo's history: both are cases of a number that was
+  measured correctly and *labelled* wrongly. The measurement was never the weak part.
+
+### Bug 2: three cmdlets I was about to call do not exist
+
+**Symptom.** Caught before writing any code, by checking first:
+
+```
+MISS Get-MgInformationProtectionPolicyLabel
+MISS Get-MgBetaInformationProtectionPolicyLabel
+MISS Get-MgSecurityLabelsSensitivityLabel
+OK   Get-MgDeviceManagementManagedDevice
+OK   Get-MgApplication
+```
+
+**Root cause.** Sensitivity-label cmdlets are not in `Microsoft.Graph` 2.36.1 the way the device-management and
+application ones are.
+
+**Fix.** Check 6 calls the REST endpoint directly via `Invoke-MgGraphRequest -Uri
+'v1.0/security/informationProtection/sensitivityLabels'` instead of depending on a cmdlet that is not there.
+
+**Takeaway.** This is the same shape as the `microsoft/setup-powershell` bug from the CI round — assuming a thing
+exists because an analogous thing does. That entry's takeaway was *"verify external action existence before
+referencing it."* Applying it cost one command and saved a round of CI.
+
+### Bug 3: README documented an entry point that was deleted
+
+`./audit.ps1` and `./audit-dry.ps1` are still in the README's usage section. Neither file exists; `run.ps1` has
+been the single entry point since `d353ed6` ("consolidate wrappers"). Fixed to `./run.ps1 audit [-DryRun]`.
+
+**Takeaway.** Deleting a file does not delete the sentence that told people to run it. A consolidation commit
+should grep the docs for the paths it removes.
+
+### Design note: why `Blocked` is a separate status from `NotLicensed`
+
+Graph returns HTTP 403 both for *"your tenant plan does not include this"* and for *"your app registration lacks
+the scope"*. The exception message alone does not distinguish them. Collapsing both into `NotLicensed` would
+produce a confident diagnosis the evidence does not support — so `Blocked` records the ambiguity and keeps the raw
+message. Only an explicit licensing string (`NonPremiumTenant`, `does not have a service plan`, …) yields
+`NotLicensed`.
+
+This matters for how the toolkit gets talked about. "Not licensed" is a fact about the tenant; "403" is a fact
+about the response. Only one of them was actually observed.
+
+### Design note: check 8 points at this toolkit
+
+The README argues that interactive client-secret auth is a sandbox trade-off and that production should use OIDC
+federation or a managed identity. Check 8 audits app-registration secret and certificate expiry — so the toolkit
+now **measures** the class of risk it previously only described. A long-lived secret nobody is tracking is exactly
+the failure that argument predicts.
+
+### Verification performed
+
+| Step | Result |
+|---|---|
+| Syntax parse, all 13 `.ps1` | **13/13 OK** |
+| `Invoke-Pester` (Pester 5.9.1) | **36 passed / 0 failed** (was 23; 13 new) |
+| `Invoke-ScriptAnalyzer`, CI's exclusion set | **0 errors**, 8 warnings — all pre-existing patterns (BOM, positional `Join-Path`) |
+| Live `./run.ps1 audit` | ⚠️ **not run.** Requires interactive tenant credentials via `setup/Connect-M365.ps1` |
+
+🔴 **Checks 6, 7 and 8 are written and unit-tested but have never been executed against a live tenant.** Until
+`./run.ps1 audit` has been run twice and the JSON logs recorded here, they are *implemented*, not *verified* — and
+the difference is exactly what Bug 1 was about.
+
+### Meta: local/CI version skew, caught in passing
+
+`Install-Module Pester` gave **6.1.0** locally, while `.github/workflows/ci.yml` pins `-MaximumVersion 5.999`.
+Same code, two engines. Installed 5.9.1 alongside and pinned the local run with
+`Import-Module Pester -RequiredVersion 5.9.1`.
+
+The build log's own earlier advice — *"install Pester locally and run tests before pushing"* — is only useful if
+what you install is what CI runs.
+
 ## How to add entries
 
 When something interesting happens — a real bug, a non-obvious design choice, a "huh, didn't expect that" moment — append a section under today's date. Use the structure:

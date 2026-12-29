@@ -25,8 +25,17 @@ Manual baselines are estimates, not measurements.
 | Bulk user onboarding — **10 users created** | ~30 min | **8.3 sec** | **~217x** | `onboarding-20260410-125258.json` |
 | Same operation, second run — all 10 NoOp | -- | 3.8–15.5 sec (5 runs) | -- | `onboarding-v2-*.json` |
 | Pre-flight validation of a 10-row CSV | ~5 min | <1 sec | -- | not logged |
-| Security posture audit — 5 checks, 11 users, 3 findings | ~4 hours | **5.03 sec** | **~2800x** | `security-audit-20260413-103228.json` |
+| Security posture audit — **4 of 5 checks completed**, 11 users, **1 actionable finding** | ~4 hours | **5.03 sec** | see note | `security-audit-20260413-103228.json` |
 | Employee offboarding — 2 users evaluated, **0 offboarded** | ~1 hour | 5.31 sec | -- | `offboarding-20260413-130007.json` |
+
+> **Correction (2026-08-27).** This table previously read *"5 checks, 11 users, 3 findings"* for the audit row.
+> Re-reading the cited log, those three rows were: **1 real finding** (a privileged-role assignment, severity Critical),
+> **1 failed check** (the MFA check errored on that run and wrote a synthetic `CHECK FAILED` row into its own finding
+> list, severity `Error`), and **1 informational row** (free-tier inactive-account age proxy, severity `Info`).
+> So the audit did not find three problems — it found one, skipped one check, and noted one fact.
+> The speedup figure is withheld rather than restated: a 4-hour manual baseline was an estimate for five checks,
+> and only four of them ran. The counting bug behind this is fixed in the current version — findings and check
+> status are now separate, and a check that cannot run contributes zero findings. See `docs/build-log.md`.
 
 > The onboarding row is the run that actually provisioned all ten accounts. A second run against the
 > same tenant is a no-op by design — idempotency is the point — so its duration measures reconciliation,
@@ -98,7 +107,8 @@ m365-automation-toolkit/
 │   └── Connect-M365.ps1            # one-shot interactive auth
 ├── modules/
 │   └── M365Helper/
-│       └── Invoke-WithRetry.ps1         # exponential backoff for Graph 429/503
+│       ├── Invoke-WithRetry.ps1         # exponential backoff for Graph 429/503
+│       └── Get-CheckStatus.ps1          # check-status model (Completed/NotLicensed/Blocked/Failed)
 ├── scripts/
 │   ├── 01-bulk-onboarding/
 │   │   ├── Test-OnboardingCsv.ps1       # pre-flight validation
@@ -120,7 +130,8 @@ m365-automation-toolkit/
 │   └── sample-audit-log.json            # sanitized example output
 ├── tests/                               # Pester 5 tests
 │   ├── Test-OnboardingCsv.Tests.ps1
-│   └── Invoke-WithRetry.Tests.ps1
+│   ├── Invoke-WithRetry.Tests.ps1
+│   └── Get-CheckStatus.Tests.ps1
 ├── logs/                                # JSON audit logs (gitignored runtime artifacts)
 │   └── .gitkeep
 ├── .github/
@@ -320,24 +331,50 @@ A sanitized sample audit log is available at [`docs/sample-audit-log.json`](docs
 
 ## Script: Security Posture Audit
 
-`Get-SecurityPosture.ps1` performs five automated security checks:
+`Get-SecurityPosture.ps1` performs eight automated security checks:
 
-| Check | What it detects | Severity |
-|---|---|---|
-| MFA registration | Active users without MFA | High |
-| Inactive accounts | No sign-in for 90+ days (or creation age on free tenants) | Medium |
-| Privileged roles | Global Admin, User Admin, Security Admin, etc. | Critical |
-| Guest accounts | External B2B users | Low |
-| Password policy | Accounts with password-never-expires | Medium |
+> **What has actually run.** Checks 1-5 ran once against a live test tenant on 2026-04-13 (4 completed, the MFA
+> check failed). Checks 6-8 are covered by unit tests only and have not been run against a live tenant yet.
+
+| # | Check | What it detects | Severity | Needs |
+|:-:|---|---|---|---|
+| 1 | MFA registration | Active users without MFA | High | — |
+| 2 | Inactive accounts | No sign-in for 90+ days (or creation age on free tenants) | Medium | — |
+| 3 | Privileged roles | Global Admin, User Admin, Security Admin, etc. | Critical | — |
+| 4 | Guest accounts | External B2B users | Low | — |
+| 5 | Password policy | Accounts with password-never-expires | Medium | — |
+| 6 | **Sensitivity labels** | Published Purview labels; flags a licensed tenant with none | Medium | **Purview license** |
+| 7 | **Intune compliance** | Managed devices not in a `compliant` state | Medium | **Intune license** |
+| 8 | **App secret expiry** | App-registration secrets/certs expired or expiring within 30 days | High | — |
+
+### Check status is reported separately from findings
+
+Every check reports one of four statuses — `Completed`, `NotLicensed`, `Blocked`, `Failed` — and **a check that
+could not run contributes zero findings.** This is the fix for the counting bug described in the correction note above.
+
+`Blocked` exists because Microsoft Graph returns HTTP 403 both for *"your plan does not include this"* and for
+*"your app registration lacks the scope"*. The error alone cannot distinguish them, so the audit records the
+ambiguity instead of guessing which one it was.
+
+Checks 6 and 7 are expected to report `NotLicensed` or `Blocked` on the free tenant this toolkit was developed
+against. They still record `WhatItWouldCheck`, so a check that never ran is distinguishable from one that was
+never written.
+
+**Deliberate scope limit:** DLP *policies* are not enumerable through Graph — they require Security & Compliance
+PowerShell (`Connect-IPPSSession` → `Get-DlpCompliancePolicy`) and a licensed tenant. Check 6 covers sensitivity
+labels, which is the part Graph actually exposes. Claiming DLP coverage here would claim something the code does not do.
 
 Outputs: console summary, JSON audit log, and Excel workbook with one sheet
 per finding category. Gracefully degrades on free Entra ID tenants (no
 `SignInActivity` → falls back to `CreatedDateTime`).
 
+```powershell
+./run.ps1 audit             # Full audit -> Console + JSON + Excel
+./run.ps1 audit -DryRun     # List the checks without querying Graph
 ```
-./audit.ps1          # Full audit → Console + JSON + Excel
-./audit-dry.ps1      # Preview checks without querying Graph
-```
+
+> These replace `./audit.ps1` / `./audit-dry.ps1`, which this README referenced but which do not exist in the
+> repository — `run.ps1` has been the single entry point since the wrapper consolidation (`d353ed6`).
 
 ## Roadmap
 
@@ -348,6 +385,7 @@ per finding category. Gracefully degrades on free Entra ID tenants (no
 - [x] **Day 2** -- security posture audit (5 checks, JSON + Excel output, free-tier graceful degradation)
 - [x] **Day 3** -- automated offboarding (disable, revoke sessions, remove groups/manager, retention group)
 - [x] **v2.2** -- Pester 5 unit tests + PSScriptAnalyzer lint + CI three-stage pipeline (syntax / lint / test)
+- [x] **v2.3** -- security audit 5 -> 8 checks; check status separated from findings (`NotLicensed`/`Blocked` are first-class); audit log schema v2.0
 - [ ] **v3** -- replace interactive auth with `SecretManagement`, add `$batch` endpoint for bulk Graph operations, Pester integration tests against a sandbox tenant
 
 ## How this was built
